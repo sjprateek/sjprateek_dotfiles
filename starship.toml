@@ -1,0 +1,21 @@
+# One line, no blank line between prompts: host, folder, git marker.
+add_newline = false
+format = "$hostname$directory$git_branch$character"
+
+[hostname]
+# Shown locally too, so identical terminals on different PCs can be told apart.
+ssh_only = false
+format = "[$hostname](bold green) "
+
+[directory]
+truncation_length = 1
+truncate_to_repo = false
+truncation_symbol = ""
+
+# Only marks that this is a git workspace; no branch name or status.
+[git_branch]
+format = "[](yellow) "
+
+[character]
+success_symbol = "[❯](bold cyan)"
+error_symbol = "[✗](bold red)"
