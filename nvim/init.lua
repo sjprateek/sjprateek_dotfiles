@@ -483,11 +483,12 @@ local function no_download_spec()
     { "mason-org/mason-lspconfig.nvim", cond = false },
     {
       "nvim-treesitter/nvim-treesitter",
+      optional = true,
       opts = function(_, opts)
         opts.ensure_installed = {} -- copied parsers still work
       end,
     },
-    { "saghen/blink.cmp", opts = { fuzzy = { implementation = "lua" } } }, -- no prebuilt binary
+    { "saghen/blink.cmp", optional = true, opts = { fuzzy = { implementation = "lua" } } }, -- no prebuilt binary
     {
       "neovim/nvim-lspconfig",
       opts = function(_, opts)
@@ -595,7 +596,9 @@ require("lazy").setup({
     { "folke/noice.nvim", enabled = false },
 
     -- Signature help while typing arguments, which noice used to provide.
-    { "saghen/blink.cmp", opts = { signature = { enabled = true } } },
+    -- optional, here and in no_download_spec, where LazyVim pins the plugin: on a
+    -- first install lazy.nvim fetches our own specs before LazyVim's are there.
+    { "saghen/blink.cmp", optional = true, opts = { signature = { enabled = true } } },
 
     -- No animated scrolling, and no start menu: plain `nvim` is an empty buffer.
     { "folke/snacks.nvim", opts = { scroll = { enabled = false }, dashboard = { enabled = false } } },
