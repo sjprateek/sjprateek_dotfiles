@@ -6,6 +6,13 @@
 -- Layout: globals, remote clipboard, options, theme, transparency, plugins,
 -- theme reload.
 
+-- LazyVim needs 0.11.2, and distro packages can be much older. Stop before the
+-- first newer API, leaving a plain but working Neovim.
+if vim.fn.has("nvim-0.11.2") == 0 then
+  vim.api.nvim_echo({ { "Neovim 0.11.2 or newer is needed for this config; starting without it.", "WarningMsg" } }, true, {})
+  return
+end
+
 -- 1. Globals LazyVim reads while it loads -------------------------------------
 
 -- LazyVim writes this file (:LazyExtras, news bookkeeping), by default into the
@@ -18,9 +25,9 @@ vim.g.lazyvim_explorer = "neo-tree"
 
 -- 2. Remote clipboard (from Omarchy) ------------------------------------------
 
--- In tmux, SSH or herdr, copies reach the local Wayland clipboard and attached
--- terminals. Reads use Wayland or tmux's buffer, falling back to this Neovim's
--- last copy. Never query the terminal with OSC 52: support for writes does not
+-- In tmux, SSH or herdr, copies reach the local system clipboard and attached
+-- terminals. Reads use the system clipboard or tmux's buffer, falling back to
+-- this Neovim's last copy. Never query the terminal with OSC 52: support for writes does not
 -- imply permission to read, and an unanswered query blocks ordinary paste for
 -- ten seconds. To insert new text from the host when no readable clipboard
 -- exists, use terminal paste.
@@ -58,6 +65,75 @@ local function ancestor_process_named(name)
   return false
 end
 
+-- Copy and paste commands for this machine's graphical clipboard, if any.
+local function system_clipboard(in_ssh)
+  local function has(a, b)
+    return vim.fn.executable(a) == 1 and vim.fn.executable(b or a) == 1
+  end
+  local function selection(register)
+    return register == "*" and "primary" or "clipboard"
+  end
+
+  if vim.env.WAYLAND_DISPLAY ~= nil and has("wl-copy", "wl-paste") then
+    local function primary(cmd, register)
+      if register == "*" then
+        cmd[#cmd + 1] = "--primary"
+      end
+      return cmd
+    end
+    return {
+      copy = function(register)
+        return primary({ "wl-copy", "--sensitive", "--type", "text/plain" }, register)
+      end,
+      paste = function(register)
+        return primary({ "wl-paste", "--no-newline" }, register)
+      end,
+    }
+  end
+
+  -- Over SSH these would reach the remote machine's own, unrelated clipboard.
+  if in_ssh then
+    return
+  end
+
+  if has("pbcopy", "pbpaste") then
+    return {
+      copy = function()
+        return { "pbcopy" }
+      end,
+      paste = function()
+        return { "pbpaste" }
+      end,
+    }
+  end
+
+  if (vim.env.DISPLAY or "") == "" then
+    return
+  end
+
+  if has("xclip") then
+    return {
+      copy = function(register)
+        return { "xclip", "-i", "-selection", selection(register) }
+      end,
+      paste = function(register)
+        return { "xclip", "-o", "-selection", selection(register) }
+      end,
+    }
+  end
+
+  if has("xsel") then
+    return {
+      copy = function(register)
+        return { "xsel", "--input", "--" .. selection(register) }
+      end,
+      paste = function(register)
+        return { "xsel", "--output", "--" .. selection(register) }
+      end,
+    }
+  end
+end
+
 local function setup_remote_clipboard()
   local in_tmux = vim.env.TMUX ~= nil
   local in_ssh = vim.env.SSH_TTY ~= nil or vim.env.SSH_CONNECTION ~= nil
@@ -68,9 +144,7 @@ local function setup_remote_clipboard()
   end
 
   local osc52 = require("vim.ui.clipboard.osc52")
-  local has_wayland = vim.env.WAYLAND_DISPLAY ~= nil
-    and vim.fn.executable("wl-copy") == 1
-    and vim.fn.executable("wl-paste") == 1
+  local system = system_clipboard(in_ssh)
 
   local has_tmux = in_tmux and vim.fn.executable("tmux") == 1
   local last_copy = {}
@@ -86,12 +160,11 @@ local function setup_remote_clipboard()
     return function(lines, regtype)
       last_copy[register] = { vim.deepcopy(lines), regtype }
 
-      if has_wayland then
-        local cmd = { "wl-copy", "--sensitive", "--type", "text/plain" }
-        if register == "*" then
-          cmd[#cmd + 1] = "--primary"
-        end
-        vim.fn.system(cmd, lines)
+      if system then
+        -- No output pipes: xclip stays running to serve the selection, and
+        -- would keep them open, hanging Neovim.
+        local input = table.concat(lines, "\n")
+        vim.system(system.copy(register), { stdin = input, stdout = false, stderr = false }):wait()
       end
 
       if vim.g.omarchy_remote_clipboard_osc52 ~= false then
@@ -128,7 +201,7 @@ local function setup_remote_clipboard()
       if
         has_tmux
         and register == "+"
-        and (in_ssh or not has_wayland)
+        and (in_ssh or not system)
         and vim.g.omarchy_remote_clipboard_osc52 ~= false
       then
         local buffers = vim.fn.systemlist({
@@ -146,11 +219,8 @@ local function setup_remote_clipboard()
         -- Pin the buffer selected above: a concurrent copy must not change
         -- which payload we read after checking its identity against the marker.
         cmd = { "tmux", "save-buffer", "-b", buffers[1], "-" }
-      elseif has_wayland then
-        cmd = { "wl-paste", "--no-newline" }
-        if register == "*" then
-          cmd[#cmd + 1] = "--primary"
-        end
+      elseif system then
+        cmd = system.paste(register)
       end
 
       if cmd then
@@ -205,19 +275,27 @@ vim.api.nvim_create_autocmd("User", {
 -- Omarchy rewrites this plugin spec on every theme change.
 local omarchy_theme = vim.env.HOME .. "/.local/state/omarchy/current/theme/neovim.lua"
 
--- The theme's plugin spec, or Tokyo Night on a PC without Omarchy.
-local function theme_spec()
+-- The theme file's plugin spec, or nil while it is missing, half-written or
+-- broken.
+local function read_theme()
   local chunk = loadfile(omarchy_theme)
   if chunk then
     local ok, spec = pcall(chunk)
-    if ok and type(spec) == "table" then
+    if ok and type(spec) == "table" and next(spec) ~= nil then
       return spec
     end
   end
-  return {
-    { "folke/tokyonight.nvim", priority = 1000 },
-    { "LazyVim/LazyVim", opts = { colorscheme = "tokyonight-night" } },
-  }
+end
+
+-- The last theme that read cleanly, or Tokyo Night on a PC without Omarchy.
+local last_theme = {
+  { "folke/tokyonight.nvim", priority = 1000 },
+  { "LazyVim/LazyVim", opts = { colorscheme = "tokyonight-night" } },
+}
+
+local function theme_spec()
+  last_theme = read_theme() or last_theme
+  return vim.deepcopy(last_theme)
 end
 
 -- 5. Transparency -------------------------------------------------------------
@@ -316,6 +394,9 @@ require("lazy").setup({
     -- No floating command line or message popups from noice.
     { "folke/noice.nvim", enabled = false },
 
+    -- Signature help while typing arguments, which noice used to provide.
+    { "saghen/blink.cmp", opts = { signature = { enabled = true } } },
+
     -- No animated scrolling.
     { "folke/snacks.nvim", opts = { scroll = { enabled = false } } },
 
@@ -406,17 +487,18 @@ apply_transparency()
 -- Re-apply the theme in a running Neovim. lazy.nvim fires LazyReload after it
 -- has re-read the plugin specs.
 vim.api.nvim_create_autocmd("User", {
+  group = vim.api.nvim_create_augroup("omarchy_theme_reload", { clear = true }),
   pattern = "LazyReload",
   callback = function()
     vim.schedule(function()
       local spec = theme_spec()
 
-      local plugin_name, colorscheme
+      local theme, colorscheme
       for _, plugin in ipairs(spec) do
         if plugin[1] == "LazyVim/LazyVim" then
           colorscheme = plugin.opts and plugin.opts.colorscheme
         elseif plugin[1] then
-          plugin_name = plugin_name or plugin.name or plugin[1]
+          theme = theme or plugin
         end
       end
       if not colorscheme then
@@ -427,7 +509,13 @@ vim.api.nvim_create_autocmd("User", {
       vim.cmd("syntax reset")
       vim.o.background = "dark" -- light themes set "light" themselves
 
-      local theme_plugin = require("lazy.core.config").plugins[plugin_name]
+      -- lazy keys plugins by a short name, which the spec may not give.
+      local theme_plugin
+      for name, plugin in pairs(require("lazy.core.config").plugins) do
+        if theme and (name == theme.name or (not theme.name and plugin[1] == theme[1])) then
+          theme_plugin = plugin
+        end
+      end
       if theme_plugin then
         require("lazy.core.util").walkmods(theme_plugin.dir .. "/lua", function(modname)
           package.loaded[modname] = nil
@@ -463,12 +551,19 @@ vim.api.nvim_create_autocmd("User", {
 local theme_stat = vim.uv.fs_stat(omarchy_theme)
 if theme_stat then
   local reloader = require("lazy.manage.reloader")
-  vim.uv.new_timer():start(2000, 2000, function()
-    local stat = vim.uv.fs_stat(omarchy_theme)
-    -- A missing file is a theme switch in progress; wait for the new one.
-    if stat and not reloader.eq(theme_stat, stat) then
-      theme_stat = stat
-      reloader.reload({ { file = omarchy_theme, what = "changed" } })
-    end
-  end)
+  -- Kept in a global so that sourcing this file again restarts the same timer.
+  _G.omarchy_theme_timer = _G.omarchy_theme_timer or vim.uv.new_timer()
+  _G.omarchy_theme_timer:start(
+    2000,
+    2000,
+    vim.schedule_wrap(function()
+      local stat = vim.uv.fs_stat(omarchy_theme)
+      -- A missing or unreadable file is a theme switch in progress; wait for
+      -- the new one.
+      if stat and not reloader.eq(theme_stat, stat) and read_theme() then
+        theme_stat = stat
+        reloader.reload({ { file = omarchy_theme, what = "changed" } })
+      end
+    end)
+  )
 end
