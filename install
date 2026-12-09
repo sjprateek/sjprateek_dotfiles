@@ -97,13 +97,21 @@ if have tmux; then
   quote="'\\''"
   pointer="# Written by the dotfiles install script; change the repo file instead.
 source-file '${repo//\'/$quote}/tmux.conf'"
-  write_pointer "$config/tmux/tmux.conf" "$pointer"
-  drop_stale_link "$HOME/.tmux.conf"
+  # tmux may read several user files, so exactly one location holds the pointer
+  # and the others move aside. Before 3.2 only ~/.tmux.conf works everywhere.
   if tmux_is_old; then
-    write_pointer "$HOME/.tmux.conf" "$pointer"
-  elif [[ -e $HOME/.tmux.conf ]] && ! holds "$HOME/.tmux.conf" "$pointer"; then
-    echo "Note: $HOME/.tmux.conf is kept; tmux loads it before the repo's config."
+    target=$HOME/.tmux.conf
+  else
+    target=$config/tmux/tmux.conf
   fi
+  write_pointer "$target" "$pointer"
+  for other in "$HOME/.tmux.conf" "$config/tmux/tmux.conf" "$HOME/.config/tmux/tmux.conf"; do
+    # -ef: two spellings of the target, or the repo itself, must stay.
+    if [[ (-e $other || -L $other) && ! $other -ef $target && (-L $other || ! $other -ef $repo/tmux.conf) ]]; then
+      back_up "$other"
+      echo "Machine-local tmux settings belong in ~/.tmux_local.conf."
+    fi
+  done
 else
   echo "Skipped tmux: not installed (re-run after installing it)."
 fi
