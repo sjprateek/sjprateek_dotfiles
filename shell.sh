@@ -118,3 +118,8 @@ case $- in
     fi
     ;;
 esac
+
+# Only vi: vim stays the real Vim. Machines without nvim keep their own vi.
+if command -v nvim >/dev/null 2>&1; then
+  alias vi=nvim
+fi
