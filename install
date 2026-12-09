@@ -1,15 +1,37 @@
 #!/usr/bin/env bash
+# Hooks this repo into the existing config instead of replacing files, because
+# the distro owns ~/.bashrc and the global git config. Safe to re-run.
+set -euo pipefail
 
-set -e
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
-CONFIG="install.conf.yaml"
-DOTBOT_DIR="dotbot"
+conf=${XDG_CONFIG_HOME:-$HOME/.config}/tmux/tmux.conf
+mkdir -p -- "${conf%/*}"
+# -ef also covers a tmux directory that is itself a link into the repo.
+if [[ ! $conf -ef $repo/tmux.conf ]]; then
+  if [[ -f $conf && ! -L $conf ]]; then
+    backup=$conf.bak
+    n=1
+    while [[ -e $backup || -L $backup ]]; do
+      backup=$conf.bak.$((n++))
+    done
+    mv -- "$conf" "$backup"
+    echo "Backed up $conf to $backup"
+  fi
+  ln -sfnT -- "$repo/tmux.conf" "$conf"
+fi
 
-DOTBOT_BIN="bin/dotbot"
-BASEDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# --path expands ~ so a hand-written entry is recognised; --add keeps other includes.
+if ! git config --global --path --get-all include.path | grep -qxF -- "$repo/gitconfig"; then
+  git config --global --add include.path "$repo/gitconfig"
+fi
 
-cd "${BASEDIR}"
-git -C "${DOTBOT_DIR}" submodule sync --quiet --recursive
-git submodule update --init --recursive "${DOTBOT_DIR}"
-
-"${BASEDIR}/${DOTBOT_DIR}/${DOTBOT_BIN}" -d "${BASEDIR}" -c "${CONFIG}" "${@}"
+bashrc=$HOME/.bashrc
+printf -v line 'source %q' "$repo/shell.sh"
+if ! grep -qxF -- "$line" "$bashrc" 2>/dev/null; then
+  # Without this, a missing final newline would glue our line onto the last one.
+  if [[ -s $bashrc && -n $(tail -c1 -- "$bashrc") ]]; then
+    echo >>"$bashrc"
+  fi
+  echo "$line" >>"$bashrc"
+fi
