@@ -119,7 +119,7 @@ case $- in
     ;;
 esac
 
-# Only vi: vim stays the real Vim. Machines without nvim keep their own vi.
+# Only the vi command is aliased, so that vim still runs the real Vim.
 if command -v nvim >/dev/null 2>&1; then
   alias vi=nvim
 fi
