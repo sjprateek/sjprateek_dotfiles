@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
-# Hooks this repo into the existing config instead of replacing files, because
-# the distro owns ~/.bashrc and the global git config. Safe to re-run.
+# Hooks this repo into the existing config with small pointer files and include
+# lines, not symlinks: distro updates (Omarchy) write through or replace links.
+# Safe to re-run; a pointer that was reset is restored. Must run on bash 3.2 and
+# BSD tools (macOS).
 set -euo pipefail
+# bash 5.2 would otherwise treat \ and & in a replacement specially.
+shopt -u patsub_replacement 2>/dev/null || true
 
-repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 config=${XDG_CONFIG_HOME:-$HOME/.config}
+
+have() { command -v "$1" >/dev/null 2>&1; }
 
 # Move a path aside without overwriting an earlier backup.
 back_up() {
@@ -17,40 +23,147 @@ back_up() {
   echo "Backed up $path to $backup"
 }
 
-# Link a repo file into place, backing up a regular file that is already there.
-link() {
-  local src=$repo/$1 dest=$2
-  mkdir -p -- "${dest%/*}"
-  # -ef also covers a parent directory that is itself a link into the repo.
-  [[ $dest -ef $src ]] && return
-  if [[ -f $dest && ! -L $dest ]]; then
-    back_up "$dest"
+# The old layout symlinked home files into this repo. Writing to such a link, or
+# to a dangling one, would write into the repo, so move the link aside first.
+drop_stale_link() {
+  local path=$1 file
+  [[ -L $path ]] || return 0
+  if [[ -e $path ]]; then
+    for file in "$repo"/*; do
+      if [[ $path -ef $file ]]; then
+        back_up "$path"
+        return 0
+      fi
+    done
+  else
+    back_up "$path"
   fi
-  ln -sfnT -- "$src" "$dest"
 }
 
-link tmux.conf "$config/tmux/tmux.conf"
-link starship.toml "$config/starship.toml"
+# Not cmp: minimal RHEL installs may lack diffutils.
+holds() {
+  [[ -f $1 && ! -L $1 && $(cat "$1") == "$2" ]]
+}
 
-# Neovim would still load the other files of an existing config, so unless it is
-# already hooked up, the whole directory moves aside.
-nvim=$config/nvim
-if [[ ! $nvim/init.lua -ef $repo/nvim/init.lua && (-e $nvim || -L $nvim) ]]; then
-  back_up "$nvim"
-fi
-link nvim/init.lua "$nvim/init.lua"
-
-# --path expands ~ so a hand-written entry is recognised; --add keeps other includes.
-if ! git config --global --path --get-all include.path | grep -qxF -- "$repo/gitconfig"; then
-  git config --global --add include.path "$repo/gitconfig"
-fi
-
-bashrc=$HOME/.bashrc
-printf -v line 'source %q' "$repo/shell.sh"
-if ! grep -qxF -- "$line" "$bashrc" 2>/dev/null; then
-  # Without this, a missing final newline would glue our line onto the last one.
-  if [[ -s $bashrc && -n $(tail -c1 -- "$bashrc") ]]; then
-    echo >>"$bashrc"
+# Make a path a real file with exactly this content.
+write_pointer() {
+  local dest=$1 content=$2
+  if holds "$dest" "$content"; then
+    return 0
   fi
-  echo "$line" >>"$bashrc"
+  if [[ -e $dest || -L $dest ]]; then
+    back_up "$dest"
+  fi
+  mkdir -p -- "${dest%/*}"
+  printf '%s\n' "$content" >"$dest"
+  echo "Wrote $dest"
+}
+
+add_line() {
+  local file=$1 line=$2
+  drop_stale_link "$file"
+  if grep -qxF -- "$line" "$file" 2>/dev/null; then
+    return 0
+  fi
+  mkdir -p -- "${file%/*}"
+  # Without this, a missing final newline would glue our line onto the last one.
+  if [[ -s $file && -n $(tail -c 1 "$file") ]]; then
+    echo >>"$file"
+  fi
+  echo "$line" >>"$file"
+  echo "Added a line to $file"
+}
+
+# tmux before 3.2 does not read XDG_CONFIG_HOME (before 3.1, not even ~/.config).
+tmux_is_old() {
+  local version major minor
+  version=$(tmux -V)
+  version=${version#tmux }
+  version=${version#next-}
+  major=${version%%.*}
+  minor=${version#*.}
+  minor=${minor%%[!0-9]*}
+  case $major in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  ((major < 3 || (major == 3 && ${minor:-0} < 2)))
+}
+
+if have tmux; then
+  # A directory linked into the repo would make the pointer overwrite the source.
+  if [[ -L $config/tmux && (! -e $config/tmux || $config/tmux -ef $repo) ]]; then
+    back_up "$config/tmux"
+  fi
+  quote="'\\''"
+  pointer="# Written by the dotfiles install script; change the repo file instead.
+source-file '${repo//\'/$quote}/tmux.conf'"
+  write_pointer "$config/tmux/tmux.conf" "$pointer"
+  drop_stale_link "$HOME/.tmux.conf"
+  if tmux_is_old; then
+    write_pointer "$HOME/.tmux.conf" "$pointer"
+  elif [[ -e $HOME/.tmux.conf ]] && ! holds "$HOME/.tmux.conf" "$pointer"; then
+    echo "Note: $HOME/.tmux.conf is kept; tmux loads it before the repo's config."
+  fi
+else
+  echo "Skipped tmux: not installed (re-run after installing it)."
+fi
+
+if have nvim; then
+  nvim=$config/nvim
+  # Neovim would still load the other files of an existing config, so unless it is
+  # already hooked up, the whole directory moves aside.
+  if [[ -e $nvim || -L $nvim ]]; then
+    if [[ -L $nvim || ! -f $nvim/init.lua || -L $nvim/init.lua ||
+      $(cat "$nvim/init.lua") != 'dofile([==['*'/nvim/init.lua]==])' ]]; then
+      back_up "$nvim"
+    fi
+  fi
+  write_pointer "$nvim/init.lua" "dofile([==[$repo/nvim/init.lua]==])"
+else
+  echo "Skipped Neovim: not installed (re-run after installing it)."
+fi
+
+if have git; then
+  drop_stale_link "$HOME/.gitconfig"
+  # --path expands ~ so a hand-written entry is recognised; --add keeps other includes.
+  if ! git config --global --path --get-all include.path | grep -qxF -- "$repo/gitconfig"; then
+    git config --global --add include.path "$repo/gitconfig"
+    echo "Added the repo's gitconfig to the global git includes"
+  fi
+else
+  echo "Skipped git: not installed (re-run after installing it)."
+fi
+
+printf -v line 'source %q' "$repo/shell.sh"
+add_line "$HOME/.bashrc" "$line"
+
+# Login shells (every macOS terminal) read only the first of these that exists,
+# not ~/.bashrc.
+login=
+for file in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+  drop_stale_link "$file"
+  if [[ -z $login && -e $file ]]; then
+    login=$file
+  fi
+done
+login=${login:-$HOME/.bash_profile}
+if ! grep -qs '^[^#]*\.bashrc' "$login"; then
+  # ~/.profile is also read by sh, which must not load bash settings.
+  add_line "$login" 'if [ -n "${BASH_VERSION-}" ] && [ -f ~/.bashrc ]; then . ~/.bashrc; fi'
+fi
+
+# ZDOTDIR is often set in ~/.zshenv without being exported, so ask zsh itself.
+zdotdir=${ZDOTDIR:-$HOME}
+if have zsh; then
+  zdotdir=$(zsh -c 'print -rn -- "${ZDOTDIR:-$HOME}"')
+fi
+if have zsh || [[ ${SHELL-} == */zsh || -e $zdotdir/.zshrc || -L $zdotdir/.zshrc ]]; then
+  printf -v line 'source %q' "$repo/zshrc"
+  add_line "$zdotdir/.zshrc" "$line"
+else
+  echo "Skipped zsh: not installed (re-run after installing it)."
+fi
+
+if ! have starship; then
+  echo "Skipped starship: not installed, shells use the built-in prompt."
 fi
