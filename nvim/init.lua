@@ -3,8 +3,8 @@
 -- ~/.config/nvim: downloaded plugins live in ~/.local/share/nvim, and the lazy
 -- lockfile and LazyVim's own state live in ~/.local/state/nvim.
 --
--- Layout: globals, remote clipboard, options, theme, transparency, plugins,
--- theme reload.
+-- Layout: globals, remote clipboard, options, theme, transparency, bottom bars,
+-- plugins, theme reload.
 
 -- LazyVim needs 0.11.2, and distro packages can be much older. Stop before the
 -- first newer API, leaving a plain but working Neovim.
@@ -355,7 +355,57 @@ local function apply_transparency()
   end
 end
 
--- 6. Plugins ------------------------------------------------------------------
+-- 6. Bottom bars --------------------------------------------------------------
+
+-- The status and command lines look like the tmux status bar whatever the
+-- theme: no backgrounds, grey for secondary text, yellow for the current item,
+-- red for alerts. The theme's terminal colours are the ones tmux gets from the
+-- terminal; the fallbacks cover themes that set none.
+local bar_grey = "#666666"
+
+local function bar_yellow()
+  return vim.g.terminal_color_3 or "#d7af5f"
+end
+
+local function bar_red()
+  return vim.g.terminal_color_1 or "#d75f5f"
+end
+
+local function apply_bar_highlights()
+  local groups = {
+    StatusLine = {},
+    StatusLineNC = { fg = bar_grey, ctermfg = 241 },
+    StatusLineModified = { fg = bar_yellow(), ctermfg = 3 },
+    MsgArea = {},
+    ModeMsg = { fg = bar_grey, ctermfg = 241 },
+    MoreMsg = {},
+    Question = {},
+    WarningMsg = { fg = bar_red(), ctermfg = 1 },
+    ErrorMsg = { fg = bar_red(), ctermfg = 1 },
+  }
+  for name, hl in pairs(groups) do
+    vim.api.nvim_set_hl(0, name, hl)
+  end
+end
+
+-- Registered before lualine loads, so the colours are in place when it rebuilds.
+vim.api.nvim_create_autocmd("ColorScheme", {
+  group = vim.api.nvim_create_augroup("bottom_bars", { clear = true }),
+  callback = apply_bar_highlights,
+})
+
+local function lualine_theme()
+  local function mode(a, b, c)
+    return { a = { fg = a, bg = "None" }, b = { fg = b, bg = "None" }, c = { fg = c, bg = "None" } }
+  end
+  local theme = { inactive = mode(bar_grey, bar_grey, bar_grey) }
+  for _, name in ipairs({ "normal", "insert", "visual", "replace", "command", "terminal" }) do
+    theme[name] = mode(bar_yellow(), bar_grey, "None")
+  end
+  return theme
+end
+
+-- 7. Plugins ------------------------------------------------------------------
 
 -- Install lazy.nvim, the plugin manager, on first start.
 local lazypath = vim.fn.stdpath("data") .. "/lazy/lazy.nvim"
@@ -397,8 +447,8 @@ require("lazy").setup({
     -- Signature help while typing arguments, which noice used to provide.
     { "saghen/blink.cmp", opts = { signature = { enabled = true } } },
 
-    -- No animated scrolling.
-    { "folke/snacks.nvim", opts = { scroll = { enabled = false } } },
+    -- No animated scrolling, and no start menu: plain `nvim` is an empty buffer.
+    { "folke/snacks.nvim", opts = { scroll = { enabled = false }, dashboard = { enabled = false } } },
 
     -- A plain, see-through status line: text only, no separators or clock.
     {
@@ -407,33 +457,35 @@ require("lazy").setup({
         opts.options.icons_enabled = false
         opts.options.section_separators = ""
         opts.options.component_separators = ""
+        -- A function, so that lualine calls it again on every theme change.
+        opts.options.theme = lualine_theme
 
-        -- Lualine paints its middle sections a solid colour. Clear them on each
-        -- theme it builds, which it does again on every colorscheme change.
-        opts.options.theme = function()
-          local theme = require("lualine.utils.loader").load_theme("auto")
-          for _, mode in pairs(theme) do
-            for _, section in ipairs({ "b", "c" }) do
-              if mode[section] then
-                mode[section].bg = "None"
-              end
-            end
-          end
-          return theme
+        local function grey()
+          return { fg = bar_grey }
+        end
+        local function yellow()
+          return { fg = bar_yellow() }
+        end
+        local function red()
+          return { fg = bar_red() }
         end
 
         opts.sections = {
           lualine_a = { "mode" },
           lualine_b = { "branch" },
-          lualine_c = { { LazyVim.lualine.pretty_path() }, "diagnostics" },
+          lualine_c = {
+            { LazyVim.lualine.pretty_path({ modified_hl = "StatusLineModified", filename_hl = "" }) },
+            { "diagnostics", diagnostics_color = { error = red, warn = yellow, info = grey, hint = grey } },
+          },
           lualine_x = {
             -- number of plugin updates waiting
-            { require("lazy.status").updates, cond = require("lazy.status").has_updates },
-            "diff",
-            "filetype",
+            { require("lazy.status").updates, cond = require("lazy.status").has_updates, color = grey },
+            { "diff", diff_color = { added = grey, modified = grey, removed = grey } },
+            { "filetype", color = grey },
           },
           lualine_y = { "progress" },
-          lualine_z = { "location" },
+          -- section z takes the mode's yellow unless told otherwise
+          lualine_z = { { "location", color = grey } },
         }
       end,
     },
@@ -481,8 +533,9 @@ require("lazy").setup({
 })
 
 apply_transparency()
+apply_bar_highlights()
 
--- 7. Theme reload -------------------------------------------------------------
+-- 8. Theme reload -------------------------------------------------------------
 
 -- Re-apply the theme in a running Neovim. lazy.nvim fires LazyReload after it
 -- has re-read the plugin specs.
