@@ -1,5 +1,6 @@
 # Sourced by bash and zsh, so everything here has to work in both. These are
 # functions, not scripts: mkc has to change the caller's directory.
+# "builtin cd" because Omarchy aliases cd to a zoxide wrapper that prints.
 
 # bash run as sh (it can read ~/.profile) rejects names like 3p and <( ).
 if [ -n "${BASH_VERSION-}" ] && shopt -qo posix; then
@@ -11,12 +12,12 @@ if [ -n "${ZSH_VERSION-}" ]; then
   # eval: bash cannot parse zsh's way of naming the sourced file.
   eval 'export STARSHIP_CONFIG=${${(%):-%x}:A:h}/starship.toml'
 else
-  STARSHIP_CONFIG=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/starship.toml
+  STARSHIP_CONFIG=$(CDPATH= builtin cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/starship.toml
   export STARSHIP_CONFIG
 fi
 
 mkc() {
-  mkdir -p -- "$1" && cd -- "$1"
+  mkdir -p -- "$1" && builtin cd -- "$1"
 }
 
 # Split the current tmux pane into a grid. Only that pane is divided (no
