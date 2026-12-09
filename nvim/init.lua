@@ -4,7 +4,11 @@
 -- lockfile and LazyVim's own state live in ~/.local/state/nvim.
 --
 -- Layout: globals, remote clipboard, options, theme, transparency, bottom bars,
--- plugins, theme reload.
+-- network, plugins, theme reload.
+--
+-- Where GitHub cannot be reached nothing is downloaded, only installed plugins
+-- and tools on PATH are used, and the status line says so. NVIM_OFFLINE=1
+-- forces that, =0 forces online, =git allows plugin downloads through git only.
 
 -- LazyVim needs 0.11.2, and distro packages can be much older. Stop before the
 -- first newer API, leaving a plain but working Neovim.
@@ -255,20 +259,18 @@ end
 
 -- LazyVim sets its own defaults while lazy.nvim loads, then fires this event.
 -- Anything set before that would be overwritten.
-vim.api.nvim_create_autocmd("User", {
-  pattern = "LazyVimOptions",
-  once = true,
-  callback = function()
-    setup_remote_clipboard()
+local function apply_options()
+  setup_remote_clipboard()
 
-    vim.opt.relativenumber = false
-    vim.g.autoformat = false -- no format on save
+  vim.opt.relativenumber = false
+  vim.g.autoformat = false -- no format on save
 
-    -- Classic bottom command line. The status line stays LazyVim's single
-    -- global one (laststatus=3).
-    vim.opt.cmdheight = 1
-  end,
-})
+  -- Classic bottom command line. The status line stays LazyVim's single
+  -- global one (laststatus=3).
+  vim.opt.cmdheight = 1
+end
+
+vim.api.nvim_create_autocmd("User", { pattern = "LazyVimOptions", once = true, callback = apply_options })
 
 -- 4. Theme --------------------------------------------------------------------
 
@@ -405,22 +407,170 @@ local function lualine_theme()
   return theme
 end
 
--- 7. Plugins ------------------------------------------------------------------
+-- 7. Network ------------------------------------------------------------------
+
+local function exists(path)
+  return vim.uv.fs_stat(path) ~= nil
+end
+
+local function have(program)
+  return vim.fn.executable(program) == 1
+end
+
+local lazy_root = vim.fn.stdpath("data") .. "/lazy"
+local lazypath = lazy_root .. "/lazy.nvim"
+
+-- 0 online, 2 git works but other downloads do not, anything else offline. git
+-- and curl are asked themselves, so their proxy and mirror settings apply.
+local function network_status()
+  local forced = ({ ["0"] = 0, ["1"] = 1, git = 2 })[vim.env.NVIM_OFFLINE]
+  if forced then
+    return forced
+  end
+
+  local cache = vim.fn.stdpath("state") .. "/network"
+  local stat = vim.uv.fs_stat(cache)
+  local last = stat and tonumber(vim.fn.readfile(cache)[1])
+  if last and os.time() - stat.mtime.sec < 600 then
+    return last
+  end
+
+  vim.fn.mkdir(vim.fn.stdpath("state"), "p")
+  local limit = have("timeout") and "timeout 5 " or ""
+  local script = limit .. "git ls-remote https://github.com/folke/lazy.nvim.git HEAD || exit 1\n"
+    .. limit .. "curl -sfI https://github.com/mason-org/mason-registry/releases/latest || exit 2"
+  local probe = vim.system(
+    { "sh", "-c", script },
+    -- detached, so that nothing can stop to ask for a password
+    { stdout = false, stderr = false, detach = true, env = { GIT_TERMINAL_PROMPT = "0" } },
+    function(result)
+      local file = io.open(cache, "w")
+      if file then
+        file:write(result.code)
+        file:close()
+      end
+    end
+  )
+  -- Only the very first start waits. Later ones use the last answer while the
+  -- probe runs, so a firewall that drops packets does not delay them.
+  return last or probe:wait(3000).code
+end
+
+local status = network_status()
+
+-- Without the plugins there is only Neovim itself, with the system's clangd.
+local function plain_neovim()
+  vim.g.loaded_spellfile_plugin = true -- would offer to download dictionaries
+  apply_options()
+  apply_transparency()
+  apply_bar_highlights()
+  vim.o.statusline = "%<%f %h%m%r%=offline mode (no internet), plugins not installed  %l,%c  %P"
+  if have("clangd") then
+    vim.lsp.config("clangd", {
+      cmd = { "clangd" },
+      filetypes = { "c", "cpp", "objc", "objcpp", "cuda" },
+      root_markers = { ".clangd", "compile_commands.json", "compile_flags.txt", ".git" },
+    })
+    vim.lsp.enable("clangd")
+  end
+end
+
+-- Plugin changes when nothing but git may download.
+local function no_download_spec()
+  return {
+    -- cond rather than enabled, so that :Lazy clean does not delete them.
+    { "mason-org/mason.nvim", cond = false },
+    { "mason-org/mason-lspconfig.nvim", cond = false },
+    {
+      "nvim-treesitter/nvim-treesitter",
+      opts = function(_, opts)
+        opts.ensure_installed = {} -- copied parsers still work
+      end,
+    },
+    { "saghen/blink.cmp", opts = { fuzzy = { implementation = "lua" } } }, -- no prebuilt binary
+    {
+      "neovim/nvim-lspconfig",
+      opts = function(_, opts)
+        -- Use the language servers on PATH; starting a missing one is an error.
+        for name, program in pairs({
+          bashls = "bash-language-server",
+          clangd = "clangd",
+          gopls = "gopls",
+          lua_ls = "lua-language-server",
+          marksman = "marksman",
+          pyright = "pyright-langserver",
+          ruff = "ruff",
+          rust_analyzer = "rust-analyzer",
+        }) do
+          opts.servers[name] = have(program) and (opts.servers[name] or {}) or { enabled = false }
+        end
+      end,
+    },
+    {
+      "stevearc/conform.nvim",
+      opts = { formatters_by_ft = { python = { "ruff_format", "black", stop_after_first = true } } },
+    },
+    {
+      "mfussenegger/nvim-lint",
+      opts = function(_, opts)
+        -- A missing linter is an error too. bash-language-server runs shellcheck
+        -- itself.
+        local linters = { fish = "fish", markdown = "markdownlint-cli2", python = "flake8", sh = "shellcheck" }
+        for ft, name in pairs(linters) do
+          local wanted = have(name) and not (ft == "sh" and have("bash-language-server"))
+          opts.linters_by_ft[ft] = wanted and { name } or nil
+        end
+      end,
+    },
+    {
+      "nvim-lualine/lualine.nvim",
+      opts = function(_, opts)
+        local note = status == 2 and "limited mode (git only, no downloads)" or "offline mode (no internet)"
+        table.insert(opts.sections.lualine_x, 1, {
+          function()
+            return note
+          end,
+          color = function()
+            return { fg = bar_yellow() }
+          end,
+        })
+      end,
+    },
+    -- The theme's plugin may not be installed.
+    {
+      "LazyVim/LazyVim",
+      opts = function(_, opts)
+        local colorscheme = opts.colorscheme
+        opts.colorscheme = function()
+          if not pcall(vim.cmd.colorscheme, colorscheme) then
+            vim.cmd.colorscheme("habamax")
+          end
+        end
+      end,
+    },
+  }
+end
+
+-- 8. Plugins ------------------------------------------------------------------
 
 -- Install lazy.nvim, the plugin manager, on first start.
-local lazypath = vim.fn.stdpath("data") .. "/lazy/lazy.nvim"
-if not vim.uv.fs_stat(lazypath) then
+if (status == 0 or status == 2) and not exists(lazypath) then
   local lazyrepo = "https://github.com/folke/lazy.nvim.git"
   local out = vim.fn.system({ "git", "clone", "--filter=blob:none", "--branch=stable", lazyrepo, lazypath })
   if vim.v.shell_error ~= 0 then
-    vim.api.nvim_echo({
-      { "Failed to clone lazy.nvim:\n", "ErrorMsg" },
-      { out, "WarningMsg" },
-      { "\nPress any key to exit..." },
-    }, true, {})
-    vim.fn.getchar()
-    os.exit(1)
+    vim.api.nvim_echo({ { "Failed to clone lazy.nvim:\n", "ErrorMsg" }, { out, "WarningMsg" } }, true, {})
+    status = 1
   end
+end
+
+local offline = status ~= 0 and status ~= 2 -- no git either
+if offline and not (exists(lazypath) and exists(lazy_root .. "/LazyVim") and exists(lazy_root .. "/snacks.nvim")) then
+  return plain_neovim()
+end
+if status ~= 0 then
+  vim.g.loaded_spellfile_plugin = true
+  -- Tools copied over in Mason's directory; the system's own come first.
+  vim.env.PATH = vim.env.PATH .. ":" .. vim.fn.stdpath("data") .. "/mason/bin"
 end
 vim.opt.rtp:prepend(lazypath)
 
@@ -517,14 +667,21 @@ require("lazy").setup({
     -- The active theme, last so it wins. A function, so that a reload reads the
     -- new theme.
     { name = "omarchy-theme", import = theme_spec },
+
+    status ~= 0 and { name = "no-downloads", import = no_download_spec } or nil,
   },
   defaults = {
     lazy = false, -- our own plugins load at startup
     version = false, -- latest commit; many plugins' releases are outdated
+    -- Offline, a plugin that is not installed is left out, not an error.
+    cond = offline and function(plugin)
+      return exists(plugin.dir)
+    end or nil,
   },
   lockfile = vim.fn.stdpath("state") .. "/lazy-lock.json",
-  install = { colorscheme = { "tokyonight", "habamax" } },
-  checker = { enabled = true, notify = false }, -- look for updates quietly
+  install = { missing = not offline, colorscheme = { "tokyonight", "habamax" } },
+  checker = { enabled = not offline, notify = false }, -- look for updates quietly
+  rocks = { enabled = status == 0 },
   performance = {
     rtp = {
       disabled_plugins = { "gzip", "tarPlugin", "tohtml", "tutor", "zipPlugin" },
@@ -535,7 +692,7 @@ require("lazy").setup({
 apply_transparency()
 apply_bar_highlights()
 
--- 8. Theme reload -------------------------------------------------------------
+-- 9. Theme reload -------------------------------------------------------------
 
 -- Re-apply the theme in a running Neovim. lazy.nvim fires LazyReload after it
 -- has re-read the plugin specs.
