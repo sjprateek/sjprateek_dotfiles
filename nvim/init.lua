@@ -1,0 +1,474 @@
+-- Neovim config: LazyVim, all in this one file, shared between several PCs.
+-- Follows the Omarchy theme where there is one. Nothing else belongs in
+-- ~/.config/nvim: downloaded plugins live in ~/.local/share/nvim, and the lazy
+-- lockfile and LazyVim's own state live in ~/.local/state/nvim.
+--
+-- Layout: globals, remote clipboard, options, theme, transparency, plugins,
+-- theme reload.
+
+-- 1. Globals LazyVim reads while it loads -------------------------------------
+
+-- LazyVim writes this file (:LazyExtras, news bookkeeping), by default into the
+-- config directory.
+vim.g.lazyvim_json = vim.fn.stdpath("state") .. "/lazyvim.json"
+
+-- Needed besides the neo-tree import below: LazyVim picks its default explorer
+-- before it sees that import, and would add the snacks explorer as well.
+vim.g.lazyvim_explorer = "neo-tree"
+
+-- 2. Remote clipboard (from Omarchy) ------------------------------------------
+
+-- In tmux, SSH or herdr, copies reach the local Wayland clipboard and attached
+-- terminals. Reads use Wayland or tmux's buffer, falling back to this Neovim's
+-- last copy. Never query the terminal with OSC 52: support for writes does not
+-- imply permission to read, and an unanswered query blocks ordinary paste for
+-- ten seconds. To insert new text from the host when no readable clipboard
+-- exists, use terminal paste.
+local function proc_lines(pid, file)
+  local ok, lines = pcall(vim.fn.readfile, "/proc/" .. pid .. "/" .. file)
+  return ok and lines or {}
+end
+
+local function proc_ppid(pid)
+  for _, line in ipairs(proc_lines(pid, "status")) do
+    local ppid = line:match("^PPid:%s+(%d+)")
+    if ppid then
+      return tonumber(ppid)
+    end
+  end
+end
+
+local function ancestor_process_named(name)
+  local pid = vim.fn.getpid()
+
+  for _ = 1, 16 do
+    local ppid = proc_ppid(pid)
+    if not ppid or ppid <= 1 then
+      return false
+    end
+
+    local comm = proc_lines(ppid, "comm")[1] or ""
+    if comm:find(name, 1, true) then
+      return true
+    end
+
+    pid = ppid
+  end
+
+  return false
+end
+
+local function setup_remote_clipboard()
+  local in_tmux = vim.env.TMUX ~= nil
+  local in_ssh = vim.env.SSH_TTY ~= nil or vim.env.SSH_CONNECTION ~= nil
+  local in_herdr = vim.env.HERDR_PANE_ID ~= nil or ancestor_process_named("herdr")
+
+  if not (in_tmux or in_ssh or in_herdr) then
+    return
+  end
+
+  local osc52 = require("vim.ui.clipboard.osc52")
+  local has_wayland = vim.env.WAYLAND_DISPLAY ~= nil
+    and vim.fn.executable("wl-copy") == 1
+    and vim.fn.executable("wl-paste") == 1
+
+  local has_tmux = in_tmux and vim.fn.executable("tmux") == 1
+  local last_copy = {}
+
+  local function tmux_export_enabled()
+    local setting = vim.fn.systemlist({ "tmux", "show-options", "-sv", "set-clipboard" })
+    return vim.v.shell_error == 0 and (setting[1] == "on" or setting[1] == "external")
+  end
+
+  local function copy(register)
+    local emit = osc52.copy(register)
+
+    return function(lines, regtype)
+      last_copy[register] = { vim.deepcopy(lines), regtype }
+
+      if has_wayland then
+        local cmd = { "wl-copy", "--sensitive", "--type", "text/plain" }
+        if register == "*" then
+          cmd[#cmd + 1] = "--primary"
+        end
+        vim.fn.system(cmd, lines)
+      end
+
+      if vim.g.omarchy_remote_clipboard_osc52 ~= false then
+        if has_tmux and register == "+" then
+          -- tmux ignores zero-byte loads. Record the current buffer's identity
+          -- instead: all Neovim instances see empty until a new buffer arrives,
+          -- without deleting the user's shared tmux clipboard history.
+          if #lines == 0 or (#lines == 1 and lines[1] == "") then
+            vim.fn.system({ "tmux", "set-option", "-sF", "@omarchy-nvim-cleared-buffer", "#{buffer_name}" })
+            return
+          end
+          -- Let tmux emit OSC 52, avoiding its input parser's payload size limit.
+          -- Explicit -w bypasses set-clipboard, so honor the user's policy first.
+          local cmd = { "tmux", "load-buffer" }
+          if tmux_export_enabled() then
+            cmd[#cmd + 1] = "-w"
+          end
+          cmd[#cmd + 1] = "-"
+          vim.fn.system(cmd, lines)
+          if vim.v.shell_error == 0 then
+            return
+          end
+        end
+        emit(lines)
+      end
+    end
+  end
+
+  local function paste(register)
+    return function()
+      local cmd
+      -- tmux's buffer is shared between Neovim instances on the server. Over
+      -- SSH, prefer it to the remote machine's unrelated graphical clipboard.
+      if
+        has_tmux
+        and register == "+"
+        and (in_ssh or not has_wayland)
+        and vim.g.omarchy_remote_clipboard_osc52 ~= false
+      then
+        local buffers = vim.fn.systemlist({
+          "tmux",
+          "display-message",
+          "-p",
+          "#{buffer_name}\n#{@omarchy-nvim-cleared-buffer}",
+        })
+        if vim.v.shell_error ~= 0 then
+          return vim.deepcopy(last_copy[register] or { {}, "v" })
+        end
+        if not buffers[1] or buffers[1] == "" or buffers[1] == buffers[2] then
+          return { {}, "v" }
+        end
+        -- Pin the buffer selected above: a concurrent copy must not change
+        -- which payload we read after checking its identity against the marker.
+        cmd = { "tmux", "save-buffer", "-b", buffers[1], "-" }
+      elseif has_wayland then
+        cmd = { "wl-paste", "--no-newline" }
+        if register == "*" then
+          cmd[#cmd + 1] = "--primary"
+        end
+      end
+
+      if cmd then
+        local lines = vim.fn.systemlist(cmd, "", 1)
+        if vim.v.shell_error == 0 then
+          -- An empty clipboard is valid; only failed reads use the fallback.
+          if last_copy[register] and vim.deep_equal(lines, last_copy[register][1]) then
+            return vim.deepcopy(last_copy[register])
+          end
+          return lines
+        end
+      end
+
+      return vim.deepcopy(last_copy[register] or { {}, "v" })
+    end
+  end
+
+  vim.g.clipboard = {
+    name = "OmarchyRemoteClipboard",
+    copy = { ["+"] = copy("+"), ["*"] = copy("*") },
+    paste = { ["+"] = paste("+"), ["*"] = paste("*") },
+    cache_enabled = 0,
+  }
+
+  -- LazyVim leaves this empty over SSH.
+  if vim.g.omarchy_remote_clipboard_sync ~= false then
+    vim.opt.clipboard:append("unnamedplus")
+  end
+end
+
+-- 3. Options ------------------------------------------------------------------
+
+-- LazyVim sets its own defaults while lazy.nvim loads, then fires this event.
+-- Anything set before that would be overwritten.
+vim.api.nvim_create_autocmd("User", {
+  pattern = "LazyVimOptions",
+  once = true,
+  callback = function()
+    setup_remote_clipboard()
+
+    vim.opt.relativenumber = false
+    vim.g.autoformat = false -- no format on save
+
+    -- Classic bottom command line. The status line stays LazyVim's single
+    -- global one (laststatus=3).
+    vim.opt.cmdheight = 1
+  end,
+})
+
+-- 4. Theme --------------------------------------------------------------------
+
+-- Omarchy rewrites this plugin spec on every theme change.
+local omarchy_theme = vim.env.HOME .. "/.local/state/omarchy/current/theme/neovim.lua"
+
+-- The theme's plugin spec, or Tokyo Night on a PC without Omarchy.
+local function theme_spec()
+  local chunk = loadfile(omarchy_theme)
+  if chunk then
+    local ok, spec = pcall(chunk)
+    if ok and type(spec) == "table" then
+      return spec
+    end
+  end
+  return {
+    { "folke/tokyonight.nvim", priority = 1000 },
+    { "LazyVim/LazyVim", opts = { colorscheme = "tokyonight-night" } },
+  }
+end
+
+-- 5. Transparency -------------------------------------------------------------
+
+-- Let the terminal background show through, keeping each group's other colours.
+local function apply_transparency()
+  local groups = {
+    "Normal",
+    "NormalNC",
+    "NormalFloat",
+    "FloatBorder",
+    "Pmenu",
+    "Terminal",
+    "EndOfBuffer",
+    "FoldColumn",
+    "Folded",
+    "SignColumn",
+    "LineNr",
+    "CursorLineNr",
+    "CursorLine",
+    "StatusLine",
+    "StatusLineNC",
+    "WhichKeyFloat",
+    "TelescopeBorder",
+    "TelescopeNormal",
+    "TelescopePromptBorder",
+    "TelescopePromptTitle",
+    "NeoTreeNormal",
+    "NeoTreeNormalNC",
+    "NeoTreeVertSplit",
+    "NeoTreeWinSeparator",
+    "NeoTreeEndOfBuffer",
+    "NvimTreeNormal",
+    "NvimTreeVertSplit",
+    "NvimTreeEndOfBuffer",
+  }
+  for _, level in ipairs({ "INFO", "ERROR", "WARN", "TRACE", "DEBUG" }) do
+    for _, part in ipairs({ "Body", "Title", "Border" }) do
+      groups[#groups + 1] = "Notify" .. level .. part
+    end
+  end
+
+  -- The current line goes see-through too, leaving its number to mark it. The
+  -- file tree marks its selection with that line alone, so it keeps the colour
+  -- (read before CursorLine is cleared below).
+  local cursorline = vim.api.nvim_get_hl(0, { name = "CursorLine", link = false })
+  if cursorline.bg then
+    vim.api.nvim_set_hl(0, "NeoTreeCursorLine", { bg = cursorline.bg })
+  end
+
+  for _, name in ipairs(groups) do
+    local ok, hl = pcall(vim.api.nvim_get_hl, 0, { name = name, link = false })
+    if ok then
+      hl.bg = nil
+      vim.api.nvim_set_hl(0, name, hl)
+    end
+  end
+end
+
+-- 6. Plugins ------------------------------------------------------------------
+
+-- Install lazy.nvim, the plugin manager, on first start.
+local lazypath = vim.fn.stdpath("data") .. "/lazy/lazy.nvim"
+if not vim.uv.fs_stat(lazypath) then
+  local lazyrepo = "https://github.com/folke/lazy.nvim.git"
+  local out = vim.fn.system({ "git", "clone", "--filter=blob:none", "--branch=stable", lazyrepo, lazypath })
+  if vim.v.shell_error ~= 0 then
+    vim.api.nvim_echo({
+      { "Failed to clone lazy.nvim:\n", "ErrorMsg" },
+      { out, "WarningMsg" },
+      { "\nPress any key to exit..." },
+    }, true, {})
+    vim.fn.getchar()
+    os.exit(1)
+  end
+end
+vim.opt.rtp:prepend(lazypath)
+
+-- Installed but not loaded, so that a theme change can switch to any of them
+-- without a download.
+local function colorscheme_plugin(repo, extra)
+  return vim.tbl_extend("force", { repo, lazy = true, priority = 1000 }, extra or {})
+end
+
+require("lazy").setup({
+  spec = {
+    -- LazyVim first, then its extras, then our own changes.
+    {
+      "LazyVim/LazyVim",
+      import = "lazyvim.plugins",
+    },
+    { import = "lazyvim.plugins.extras.editor.neo-tree" }, -- file tree
+
+    { "LazyVim/LazyVim", opts = { news = { lazyvim = false, neovim = false } } },
+
+    -- No floating command line or message popups from noice.
+    { "folke/noice.nvim", enabled = false },
+
+    -- No animated scrolling.
+    { "folke/snacks.nvim", opts = { scroll = { enabled = false } } },
+
+    -- A plain, see-through status line: text only, no separators or clock.
+    {
+      "nvim-lualine/lualine.nvim",
+      opts = function(_, opts)
+        opts.options.icons_enabled = false
+        opts.options.section_separators = ""
+        opts.options.component_separators = ""
+
+        -- Lualine paints its middle sections a solid colour. Clear them on each
+        -- theme it builds, which it does again on every colorscheme change.
+        opts.options.theme = function()
+          local theme = require("lualine.utils.loader").load_theme("auto")
+          for _, mode in pairs(theme) do
+            for _, section in ipairs({ "b", "c" }) do
+              if mode[section] then
+                mode[section].bg = "None"
+              end
+            end
+          end
+          return theme
+        end
+
+        opts.sections = {
+          lualine_a = { "mode" },
+          lualine_b = { "branch" },
+          lualine_c = { { LazyVim.lualine.pretty_path() }, "diagnostics" },
+          lualine_x = {
+            -- number of plugin updates waiting
+            { require("lazy.status").updates, cond = require("lazy.status").has_updates },
+            "diff",
+            "filetype",
+          },
+          lualine_y = { "progress" },
+          lualine_z = { "location" },
+        }
+      end,
+    },
+
+    -- Every colorscheme an Omarchy theme can ask for.
+    colorscheme_plugin("ribru17/bamboo.nvim"),
+    -- Name and branch must match Omarchy 4's generated theme spec, or lazy puts
+    -- the plugin in a second directory and downloads it again on first launch.
+    colorscheme_plugin("bjarneo/aether.nvim", { branch = "v3", name = "aether" }),
+    colorscheme_plugin("bjarneo/ethereal.nvim"),
+    colorscheme_plugin("bjarneo/hackerman.nvim"),
+    colorscheme_plugin("bjarneo/vantablack.nvim"),
+    colorscheme_plugin("bjarneo/white.nvim"),
+    colorscheme_plugin("catppuccin/nvim", { name = "catppuccin" }),
+    colorscheme_plugin("neanias/everforest-nvim"),
+    colorscheme_plugin("kepano/flexoki-neovim"),
+    colorscheme_plugin("ellisonleao/gruvbox.nvim"),
+    colorscheme_plugin("rebelot/kanagawa.nvim"),
+    colorscheme_plugin("tahayvr/matteblack.nvim"),
+    colorscheme_plugin("loctvl842/monokai-pro.nvim"),
+    colorscheme_plugin("EdenEast/nightfox.nvim"),
+    colorscheme_plugin("rose-pine/neovim", { name = "rose-pine" }),
+    colorscheme_plugin("ficcdaf/ashen.nvim"),
+    colorscheme_plugin("folke/tokyonight.nvim"),
+    colorscheme_plugin("OldJobobo/miasma.nvim"),
+    colorscheme_plugin("OldJobobo/retro-82.nvim"),
+    colorscheme_plugin("omacom-io/lumon.nvim"),
+
+    -- The active theme, last so it wins. A function, so that a reload reads the
+    -- new theme.
+    { name = "omarchy-theme", import = theme_spec },
+  },
+  defaults = {
+    lazy = false, -- our own plugins load at startup
+    version = false, -- latest commit; many plugins' releases are outdated
+  },
+  lockfile = vim.fn.stdpath("state") .. "/lazy-lock.json",
+  install = { colorscheme = { "tokyonight", "habamax" } },
+  checker = { enabled = true, notify = false }, -- look for updates quietly
+  performance = {
+    rtp = {
+      disabled_plugins = { "gzip", "tarPlugin", "tohtml", "tutor", "zipPlugin" },
+    },
+  },
+})
+
+apply_transparency()
+
+-- 7. Theme reload -------------------------------------------------------------
+
+-- Re-apply the theme in a running Neovim. lazy.nvim fires LazyReload after it
+-- has re-read the plugin specs.
+vim.api.nvim_create_autocmd("User", {
+  pattern = "LazyReload",
+  callback = function()
+    vim.schedule(function()
+      local spec = theme_spec()
+
+      local plugin_name, colorscheme
+      for _, plugin in ipairs(spec) do
+        if plugin[1] == "LazyVim/LazyVim" then
+          colorscheme = plugin.opts and plugin.opts.colorscheme
+        elseif plugin[1] then
+          plugin_name = plugin_name or plugin.name or plugin[1]
+        end
+      end
+      if not colorscheme then
+        return
+      end
+
+      vim.cmd("highlight clear")
+      vim.cmd("syntax reset")
+      vim.o.background = "dark" -- light themes set "light" themselves
+
+      local theme_plugin = require("lazy.core.config").plugins[plugin_name]
+      if theme_plugin then
+        require("lazy.core.util").walkmods(theme_plugin.dir .. "/lua", function(modname)
+          package.loaded[modname] = nil
+          package.preload[modname] = nil
+        end)
+      end
+
+      -- A loaded plugin keeps its old options (two Omarchy themes can share
+      -- aether), so reload it to run setup() again.
+      if theme_plugin and theme_plugin._.loaded then
+        require("lazy.core.loader").reload(theme_plugin)
+      else
+        require("lazy.core.loader").colorscheme(colorscheme)
+      end
+
+      vim.defer_fn(function()
+        pcall(vim.cmd.colorscheme, colorscheme)
+        vim.cmd("redraw!")
+
+        vim.defer_fn(function()
+          apply_transparency()
+          -- lets plugins rebuild colours they derive from the theme
+          vim.api.nvim_exec_autocmds("ColorScheme", { modeline = false })
+          vim.api.nvim_exec_autocmds("VimEnter", { modeline = false })
+          vim.cmd("redraw!")
+        end, 5)
+      end, 5)
+    end)
+  end,
+})
+
+-- lazy.nvim only watches spec files under lua/, so watch Omarchy's theme here.
+local theme_stat = vim.uv.fs_stat(omarchy_theme)
+if theme_stat then
+  local reloader = require("lazy.manage.reloader")
+  vim.uv.new_timer():start(2000, 2000, function()
+    local stat = vim.uv.fs_stat(omarchy_theme)
+    -- A missing file is a theme switch in progress; wait for the new one.
+    if stat and not reloader.eq(theme_stat, stat) then
+      theme_stat = stat
+      reloader.reload({ { file = omarchy_theme, what = "changed" } })
+    end
+  end)
+end

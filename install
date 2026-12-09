@@ -7,25 +7,38 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 config=${XDG_CONFIG_HOME:-$HOME/.config}
 
+# Move a path aside without overwriting an earlier backup.
+back_up() {
+  local path=$1 backup=$1.bak n=1
+  while [[ -e $backup || -L $backup ]]; do
+    backup=$path.bak.$((n++))
+  done
+  mv -- "$path" "$backup"
+  echo "Backed up $path to $backup"
+}
+
 # Link a repo file into place, backing up a regular file that is already there.
 link() {
-  local src=$repo/$1 dest=$2 backup n=1
+  local src=$repo/$1 dest=$2
   mkdir -p -- "${dest%/*}"
   # -ef also covers a parent directory that is itself a link into the repo.
   [[ $dest -ef $src ]] && return
   if [[ -f $dest && ! -L $dest ]]; then
-    backup=$dest.bak
-    while [[ -e $backup || -L $backup ]]; do
-      backup=$dest.bak.$((n++))
-    done
-    mv -- "$dest" "$backup"
-    echo "Backed up $dest to $backup"
+    back_up "$dest"
   fi
   ln -sfnT -- "$src" "$dest"
 }
 
 link tmux.conf "$config/tmux/tmux.conf"
 link starship.toml "$config/starship.toml"
+
+# Neovim would still load the other files of an existing config, so unless it is
+# already hooked up, the whole directory moves aside.
+nvim=$config/nvim
+if [[ ! $nvim/init.lua -ef $repo/nvim/init.lua && (-e $nvim || -L $nvim) ]]; then
+  back_up "$nvim"
+fi
+link nvim/init.lua "$nvim/init.lua"
 
 # --path expands ~ so a hand-written entry is recognised; --add keeps other includes.
 if ! git config --global --path --get-all include.path | grep -qxF -- "$repo/gitconfig"; then
