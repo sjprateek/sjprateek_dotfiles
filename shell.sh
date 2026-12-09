@@ -98,7 +98,7 @@ case $- in
     elif [ -n "${ZSH_VERSION-}" ]; then
       _dot_prompt() {
         local mark=
-        _dot_in_git && mark='%F{yellow}±%f '
+        _dot_in_git && mark='%F{yellow}◆%f '
         PROMPT="%B%F{green}%m%f%b %B%F{cyan}%1~%f%b ${mark}%(?.%B%F{cyan}❯.%B%F{red}✗)%f%b "
       }
       autoload -Uz add-zsh-hook
@@ -107,7 +107,7 @@ case $- in
       _dot_prompt() {
         local rc=$? mark= sym='\[\e[1;36m\]❯'
         ((rc)) && sym='\[\e[1;31m\]✗'
-        _dot_in_git && mark='\[\e[0;33m\]± '
+        _dot_in_git && mark='\[\e[0;33m\]◆ '
         PS1='\[\e[1;32m\]\h \[\e[1;36m\]\W '$mark$sym'\[\e[0m\] '
         # Later PROMPT_COMMAND entries still see the last command's status.
         return $rc

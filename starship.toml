@@ -14,7 +14,7 @@ truncation_symbol = ""
 
 # Only marks that this is a git workspace; no branch name or status.
 [git_branch]
-format = "[±](yellow) "
+format = "[◆](yellow) "
 
 [character]
 success_symbol = "[❯](bold cyan)"
